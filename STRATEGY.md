@@ -58,12 +58,44 @@ floor. Measured on the dev window: 0 of 864 decisions rejected.
   land within 0.5% of each other on the forward window, and the cooldown only ever helps the
   falling-window control.
 
+## Split study: where the practice top actually sits
+
+A fixed split of the 288-step dev window, declared before the final rule was chosen:
+train 0-171, validation 172-229, hold-out 230-287. Segment scores run one strategy over the
+whole window and read each slice off its equity slice, warm state, peak starting at the slice.
+
+| entry | full | F | dd% | train | val | hold-out |
+|---|---|---|---|---|---|---|
+| **this bot** | **1.0767** | 1.0977 | 1.91 | 1.0000 | **1.0094** | 1.0799 |
+| buy & hold basket | 1.0544 | 1.0809 | 2.45 | 0.9771 | 0.9756 | 1.0630 |
+| dip, multi-order | 1.0745 | 1.0958 | 1.95 | 1.0000 | 0.9997 | 1.0777 |
+| regime exit (basket under its 96 EMA) | 0.9882 | 0.9941 | 0.59 | 1.0000 | 0.9882 | 0.9941 |
+| 50% x 2 assets | 1.0679 | 1.0908 | 2.10 | 1.0000 | 1.0001 | 1.0711 |
+| trend band | 0.9699 | 1.0142 | 4.36 | 0.9363 | 0.9459 | 0.9978 |
+| dip 99 (earlier entry) | 1.0618 | 1.0825 | 1.91 | 0.9890 | 0.9791 | 1.0649 |
+
+An oracle (perfect foresight, exact fees so it is an upper bound, fills only at candle opens,
+a buy cannot spend a pending sell's proceeds, last position sold at the final close):
+**max final BTC 1.4373**, relaxed (same-step switches) 1.4404; the best foresight path itself
+scores **1.4231**. Rank 1 on the practice board, 1.4295, lies inside that band, at 99.5% of the
+maximum: reaching it takes essentially all of the foresight. Per slice, a fresh run with
+perfect foresight tops out at train 1.1386, val 1.0392, hold-out 1.1947, so on the hold-out
+alone rank 1 is unattainable even with hindsight.
+
+Sweeps over thousands of variants (dip/trend/mean-reversion entries, band/trail/take-profit/
+regime exits, sizing 33-100%, 1-3 assets, one order in flight or not) leave this bot on top of
+the validation column; every alteration is neutral or worse. Time-mirrored window (a market
+that falls where this one rose): 0.9910, drawdown 1.15% - the long-only bad case, bounded.
+
+Five consecutive runs give one stdout sha256
+(`6c396373662c24331b82150bd69153ff7f1ec4ea6875de0d10a54d7b75343b88`).
+
 ## Honest limits
 
 One 3-day dev window is all the history there is; the final window is recorded after entries close.
-The practice leaderboard's top (1.18-1.43) is above what any rule of this kind reaches on the dev
-window: an exact-engine search over thousands of parameterised rules peaks near 1.10, and a
-genetic search only passes 1.13 with arbitrary weights, i.e. by fitting the 288 steps. This bot
-keeps a small parameter set and the two controls above instead of that fit. The bot is long-only and
-fully exposed once in: a sustained fall in the assets against BTC is its bad case, which the
-per-asset stops bound.
+The practice leaderboard's top (1.18-1.43) sits at the perfect-foresight frontier of the dev window
+(see the split study: max 1.4373), which a causal rule cannot reach; an exact-engine search over
+thousands of parameterised rules peaks near 1.10, and a genetic search only passes 1.13 with
+arbitrary weights, i.e. by fitting the 288 steps. This bot keeps a small parameter set and the two
+controls above instead of that fit. The bot is long-only and fully exposed once in: a sustained fall
+in the assets against BTC is its bad case, which the per-asset stops bound.
