@@ -1,5 +1,6 @@
-// BTC Ledger entry: a slow-EMA trend band with a trailing exit, one position per asset, and an exact
-// mirror of the replay's own bookkeeping so every order it decides is the order the replay sees.
+// BTC Ledger entry: a basket-dip buyer with per-asset exits, a trailing stop and a re-entry
+// cooldown, plus an exact mirror of the replay's own bookkeeping so every order it decides is the
+// order the replay sees.
 //
 // The protocol (agent-fun/btc-ledger/v1), one JSON object per line each way, nothing else on either stream:
 //   - In: one closed 15-minute candle per line, quoted in BTC:
@@ -28,10 +29,13 @@ const FEE_BPS = 30n;
 const BPS = 10_000n;
 
 /** The strategy's parameters (STRATEGY.md states each one and why it is there). */
-const SLOW_EMA = 96; // 24 hours of 15-minute candles: one slow trend over a 3-day window, short enough to turn
-const BAND_IN_NUM = 100n; // enter when the close is above the slow EMA (the trend is up)
-const BAND_OUT_NUM = 98n; // leave when it closes 2% under it
-const TRAIL_NUM = 95n; // or when it closes 5% under the highest close since entry
+const EMA_N = 96; // 24 hours of 15-minute candles: the slow trend of an asset, and of the basket
+const INDEX_MAX_N = 96; // the basket's 24-hour high, for the dip depth
+const DIP_NUM = 98; // buy when the basket is 2% under its 24-hour high ...
+const INDEX_BAND_NUM = 100; // ... while under its own 24-hour average (a real dip, not a drift)
+const EXIT_BAND_NUM = 98; // leave an asset when it closes 2% under its 24-hour average
+const TRAIL_NUM = 95; // or when it closes 5% under the highest close since entry
+const COOLDOWN_STEPS = 96; // after an exit, no re-entry into that asset for 24 hours: a fee-saving rule
 const POSITION_PCT = 33; // a third of holdings per asset: three assets at most, so the book stays diversified
 const HUNDRED = 100n;
 
@@ -48,10 +52,20 @@ interface Order {
 let btcBalance: bigint = START_PBTC;
 const positions = new Map<string, bigint>();
 const latestClose = new Map<string, bigint>();
-const closes = new Map<string, bigint[]>();
+const firstClose = new Map<string, bigint>();
 const peakClose = new Map<string, bigint>();
+const emaNow = new Map<string, number>();
+const normLatest = new Map<string, number>();
+const lastExitStep = new Map<string, number>();
 /** The one order in flight (decided on an earlier step, not yet filled or refused). */
 let inFlight: Order | null = null;
+/** The index history, one value per completed step, and its 24-hour average and high. */
+const indexHist: number[] = [];
+let indexEma = 0;
+let indexMax = 0;
+let indexLast = 0;
+let stepT = -1;
+let stepCount = 0;
 
 /** value(q, p) = floor(q * p / 10^12): the pBTC q units are worth at price p, as the replay computes it. */
 function value(q: bigint, p: bigint): bigint {
@@ -75,14 +89,22 @@ function equity(): bigint {
   return e;
 }
 
-/** A fixed-point EMA over the closes so far: ema = (ema*(n-1) + 2*close)/(n+1), every division floored. */
-function slowEma(asset: string): bigint | null {
-  const xs = closes.get(asset);
-  if (xs === undefined || xs.length === 0) return null;
-  const n = BigInt(SLOW_EMA);
-  let ema = xs[0]!;
-  for (let i = 1; i < xs.length; i++) ema = (ema * (n - 1n) + 2n * xs[i]!) / (n + 1n);
-  return ema;
+/** The spend of the buy still waiting to fill: BTC the replay still counts until the fill. */
+function pendingSpend(): bigint {
+  return inFlight !== null && inFlight.side === 'buy' ? inFlight.amount : 0n;
+}
+
+/** A new step begins: the previous step's basket index is complete, so fold it into the history. */
+function startStep(): void {
+  if (stepCount > 0) {
+    const idx = ([...normLatest.values()].reduce((s, x) => s + x, 0) / Math.max(1, normLatest.size));
+    indexHist.push(idx);
+    indexEma = indexEma === 0 ? idx : indexEma + (idx - indexEma) * (2 / (EMA_N + 1));
+    const window = indexHist.slice(-INDEX_MAX_N);
+    indexMax = Math.max(...window);
+    indexLast = idx;
+  }
+  stepCount++;
 }
 
 /** Applies the order in flight at this candle's open, exactly as the replay's fill() does. */
@@ -120,11 +142,21 @@ function decide(line: string): { action: 'hold' } | { action: 'buy' | 'sell'; pc
   const o = BigInt(open);
   const k = BigInt(close);
 
-  // Every line is recorded, as the replay records it before the decision: its latest close and the trend's history.
+  // A new step: fold the previous step's completed basket index into the history before this
+  // line's close joins it (all three assets of the previous step are in normLatest by now).
+  if (tMs !== stepT) {
+    stepT = tMs;
+    startStep();
+  }
+
+  // Every line is recorded, as the replay records it before the decision: its latest close and the
+  // asset's own 24-hour average (a floating-point signal, never the book).
   latestClose.set(asset, k);
-  let xs = closes.get(asset);
-  if (xs === undefined) closes.set(asset, (xs = []));
-  xs.push(k);
+  const n = 2 / (EMA_N + 1);
+  const prev = emaNow.get(asset);
+  emaNow.set(asset, prev === undefined ? Number(k) : prev + (Number(k) - prev) * n);
+  if (!firstClose.has(asset)) firstClose.set(asset, k);
+  normLatest.set(asset, Number(k) / Number(firstClose.get(asset)!));
 
   // The order in flight, relative to this line: fill it, wait for its asset, or drop it if its step has passed.
   if (inFlight !== null) {
@@ -138,24 +170,35 @@ function decide(line: string): { action: 'hold' } | { action: 'buy' | 'sell'; pc
     }
   }
 
-  const ema = slowEma(asset)!;
   const held = (positions.get(asset) ?? 0n) > 0n;
+  const emaA = emaNow.get(asset)!;
   if (held) {
     const peak = peakClose.get(asset);
     if (peak === undefined || k > peak) peakClose.set(asset, k);
-    const trailHit = peak !== undefined && k * HUNDRED < peak * TRAIL_NUM;
-    const bandHit = k * HUNDRED < ema * BAND_OUT_NUM;
+    const pk = peakClose.get(asset)!;
+    const trailHit = k * HUNDRED < pk * BigInt(TRAIL_NUM);
+    const bandHit = Number(k) * 100 < emaA * EXIT_BAND_NUM;
     if (trailHit || bandHit) {
+      lastExitStep.set(asset, stepCount);
       inFlight = { asset, side: 'sell', amount: positions.get(asset)!, decidedAt: tMs };
       return { action: 'sell', pct: 100 };
     }
     return { action: 'hold' };
   }
-  if (k * HUNDRED > ema * BAND_IN_NUM) {
-    const want = (equity() * BigInt(POSITION_PCT)) / HUNDRED;
-    if (want > btcBalance) return { action: 'hold' }; // insufficient_btc, as the replay would refuse it
-    inFlight = { asset, side: 'buy', amount: want, decidedAt: tMs };
-    return { action: 'buy', pct: POSITION_PCT };
+  // A dip of the basket: 2% under its 24-hour high while under its 24-hour average, after the cooldown.
+  const cooled = stepCount - (lastExitStep.get(asset) ?? -1_000_000) >= COOLDOWN_STEPS;
+  const dipped = indexMax > 0 && indexLast * 100 <= indexMax * DIP_NUM && indexLast * 100 < indexEma * INDEX_BAND_NUM;
+  if (cooled && dipped) {
+    const eq = equity();
+    const pendingBuy = pendingSpend();
+    const avail = btcBalance - pendingBuy;
+    const wantAll = (eq * BigInt(POSITION_PCT)) / HUNDRED;
+    const want = wantAll < avail ? wantAll : avail;
+    if (want <= 0n) return { action: 'hold' };
+    const pct = Number((want * HUNDRED) / eq);
+    if (pct < 20) return { action: 'hold' }; // the replay counts a pct under 20 as no decision
+    inFlight = { asset, side: 'buy', amount: (eq * BigInt(pct)) / HUNDRED, decidedAt: tMs };
+    return { action: 'buy', pct };
   }
   return { action: 'hold' };
 }
